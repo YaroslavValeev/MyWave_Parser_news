@@ -65,6 +65,14 @@ def test_fvls_block_calendar_yields_eight_wake_rows_skips_classic():
     assert all("Рыбинск" not in (row.get("location") or "") for row in rows)
 
 
+def test_fvls_flattened_single_line_content_still_parses():
+    """В БД пост иногда лежит без \\n — парсер должен восстановить границы."""
+    flat = " ".join(FIXTURE.read_text(encoding="utf-8").split())
+    rows = extract_competition_rows_from_item(_item(raw_content=flat, content=flat))
+    assert len(rows) == 8
+    assert set(_by_start(rows)) == MANUAL_DATE_KEYS | EXTRA_DATE_KEYS
+
+
 def test_fvls_disciplines_cable_wakeboard_cater_both():
     by_start = _by_start(extract_competition_rows_from_item(_item()))
     for key in [

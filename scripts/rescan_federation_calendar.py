@@ -81,6 +81,25 @@ def _items_from_args(args: argparse.Namespace) -> list[dict[str, Any]]:
     return _load_items_from_db(args.db, link=args.link, limit=args.limit)
 
 
+def _debug_item(item: dict[str, Any]) -> None:
+    """Почему 0 строк: длина текста, переносы, признаки секций."""
+    content = str(item.get("content") or item.get("raw_content") or item.get("transcript") or "")
+    title = str(item.get("title") or item.get("raw_title") or "")
+    source = str(item.get("source") or "")
+    link = str(item.get("link") or "")
+    print(
+        "debug: "
+        f"source={source!r} link={link!r} "
+        f"title_len={len(title)} content_len={len(content)} "
+        f"newlines={content.count(chr(10))} "
+        f"has_electro={'электротяг' in content.lower()} "
+        f"has_kater={'вейкборд-катер' in content.lower() or 'катер-доска' in content.lower()} "
+        f"has_cable_word={'кабель' in content.lower()}"
+    )
+    if content:
+        print(f"debug preview: {content[:400]!r}")
+
+
 def _collect_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -113,6 +132,13 @@ async def _main(args: argparse.Namespace) -> int:
     rows = _collect_rows(items)
     print(f"Строк календаря найдено: {len(rows)}")
     if not rows:
+        for item in items:
+            _debug_item(item)
+        print(
+            "Подсказка: если content_len=0 — в SQLite пустой текст; "
+            "прогоните с --text-file и --link. Если newlines=0 — пост сплющен в одну строку "
+            "(нужен свежий код с восстановлением строк)."
+        )
         return 1
 
     adopted: list[dict[str, Any]] | None = None

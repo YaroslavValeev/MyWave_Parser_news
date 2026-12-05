@@ -502,6 +502,56 @@ _CATER_TICKER_LABELS = {
 }
 
 
+_FLAT_BREAK_BEFORE_RE = re.compile(
+    r"("
+    r"ВЕЙКБОРД-ЭЛЕКТРОТЯГА|"
+    r"ВЕЙКБОРД-КАТЕР|"
+    r"КЛАССИЧЕСКИЕ ВОДНОЛЫЖНЫЕ|"
+    r"(?<![А-Яа-яA-Za-z])(?:Кабель|Катер)(?![А-Яа-яA-Za-z_-])|"
+    r"Кубок России|"
+    r"Чемпионат России|"
+    r"Первенство России|"
+    r"Межрегиональные соревнования|"
+    r"Всероссийские соревнования|"
+    r"[IVXLСХІ]{1,5}\s+этап\s*[-–—:]"
+    r")",
+    re.IGNORECASE,
+)
+_FLAT_DATE_AFTER_NAME_RE = re.compile(
+    r"(России|соревнования|Open|Гагарина|Истра[»\"])\s+"
+    r"(?=\d{1,2}\s*[–—-]\s*\d{1,2}\s+"
+    r"(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)\s+20\d{2})",
+    re.IGNORECASE,
+)
+_FLAT_LOCATION_AFTER_DATE_RE = re.compile(
+    r"(20\d{2}\s*г\.)\s+"
+    r"(?=(?:г\.|дер\.|х\.|Краснодарский|Московская|Республика|Свердловская))",
+    re.IGNORECASE,
+)
+
+
+def _calendar_content_lines(content: str) -> list[str]:
+    """Разбить текст календаря на строки.
+
+    Telethon обычно сохраняет \\n, но в БД пост иногда лежит «в одну строку».
+    Тогда восстанавливаем границы по секциям, названиям, этапам и датам.
+    Важно: не резать строку «I этап - 25–27 июня…» посередине.
+    """
+    text = str(content or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return []
+    if "<br" in text.lower():
+        text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", "", text)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) >= 4:
+        return lines
+    text = _FLAT_BREAK_BEFORE_RE.sub(r"\n\1", text)
+    text = _FLAT_DATE_AFTER_NAME_RE.sub(r"\1\n", text)
+    text = _FLAT_LOCATION_AFTER_DATE_RE.sub(r"\1\n", text)
+    return [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+
 def _block_section_key(line: str) -> str | None:
     """Определить секцию календаря ФВЛС.
 
@@ -571,8 +621,7 @@ def _extract_federation_block_rows(item: Mapping[str, Any]) -> list[dict[str, An
     content = _pick_text(item, "raw_content", "content", "transcript")
     if not content:
         return []
-    lines = [str(raw or "").strip() for raw in content.splitlines()]
-    lines = [line for line in lines if line]
+    lines = _calendar_content_lines(content)
     section_keys = {_block_section_key(line) for line in lines}
     section_keys.discard(None)
     # Нужна хотя бы одна целевая секция (cable/boat); skip сам по себе не включает парсер.
