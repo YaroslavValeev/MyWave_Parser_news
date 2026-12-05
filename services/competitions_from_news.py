@@ -487,7 +487,9 @@ def _build_calendar_competition_row(
 
 # --- Блочный формат календаря ФВЛС (без bullet-ов, секции «Кабель»/«Катер») ---
 
-_BLOCK_SECTIONS = {"кабель": "cable", "катер": "boat"}
+# Секции блочного календаря: cable = электротяга/кабель; boat = катер; skip = классика (не ticker).
+_BLOCK_SECTION_SKIP = "skip"
+_BLOCK_SECTIONS_EXACT = {"кабель": "cable", "катер": "boat"}
 _STAGE_LINE_RE = re.compile(
     r"^\s*(?P<stage>[IVXLСХІ]{1,5}|\d{1,2})\s*[).]?\s*этап\b\s*[-–—:]?\s*(?P<rest>.*)$",
     re.IGNORECASE,
@@ -501,9 +503,26 @@ _CATER_TICKER_LABELS = {
 
 
 def _block_section_key(line: str) -> str | None:
-    """Строка-секция «Кабель» / «Катер» (целиком, без цифр и прочего текста)."""
-    cleaned = re.sub(r"[^\w]+", " ", str(line or "").lower()).strip()
-    return _BLOCK_SECTIONS.get(cleaned)
+    """Определить секцию календаря ФВЛС.
+
+    Поддерживает короткие заголовки из письма («Кабель»/«Катер») и реальные
+    заголовки поста 2027: «ВЕЙКБОРД-ЭЛЕКТРОТЯГА…», «ВЕЙКБОРД-КАТЕР…»,
+    «КЛАССИЧЕСКИЕ ВОДНОЛЫЖНЫЕ ДИСЦИПЛИНЫ» (skip).
+    """
+    lowered = str(line or "").strip().lower()
+    if not lowered:
+        return None
+    cleaned = re.sub(r"[^\w]+", " ", lowered).strip()
+    exact = _BLOCK_SECTIONS_EXACT.get(cleaned)
+    if exact:
+        return exact
+    if "классическ" in lowered and "воднолыж" in lowered:
+        return _BLOCK_SECTION_SKIP
+    if "вейкборд-катер" in lowered or "катер-доска" in lowered:
+        return "boat"
+    if "электротяг" in lowered or "пода-вейкборд" in lowered:
+        return "cable"
+    return None
 
 
 def _date_span(text: str) -> tuple[int, int] | None:
@@ -529,19 +548,23 @@ def _cater_discipline_and_label() -> tuple[str, str]:
 def _extract_federation_block_rows(item: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Разобрать календарь ФВЛС в блочном формате.
 
-    Пример::
+    Пример (реальный пост ФВЛС 2027)::
 
-        Кабель
+        ВЕЙКБОРД-ЭЛЕКТРОТЯГА И ПОДА-ВЕЙКБОРД-ЭЛЕКТРОТЯГА
         Кубок России
         I этап - 25–27 июня 2027 г.
-        Казань
-        Катер
-        Первенство России - 9–12 августа 2027 г.
-        Сочи
+        г. Санкт-Петербург, вейкпарк «СанПарк»
+        Чемпионат России
+        4–8 августа 2027 г.
+        г. Пенза...
+        ВЕЙКБОРД-КАТЕР, КАТЕР-ДОСКА-ДЛИННАЯ И КАТЕР-ДОСКА-КОРОТКАЯ
+        Первенство России
+        9–12 августа 2027 г.
+        г. Москва...
 
-    Секция «Кабель» -> wakeboard; «Катер» -> настройка COMPETITIONS_FVLS_CATER_DISCIPLINE
-    (по умолчанию both). Работает только для доверенных источников федерации и только
-    если в тексте есть явная секция «Кабель»/«Катер»: старый bullet-формат не затрагивается.
+    Электротяга/кабель -> wakeboard; катер -> COMPETITIONS_FVLS_CATER_DISCIPLINE (по умолчанию both).
+    Классические воднолыжные дисциплины пропускаются. Работает только для доверенных
+    источников федерации; старый bullet-формат не затрагивается.
     """
     if not _is_trusted_federation_source(item):
         return []
@@ -550,7 +573,14 @@ def _extract_federation_block_rows(item: Mapping[str, Any]) -> list[dict[str, An
         return []
     lines = [str(raw or "").strip() for raw in content.splitlines()]
     lines = [line for line in lines if line]
-    if not any(_block_section_key(line) for line in lines):
+    section_keys = {_block_section_key(line) for line in lines}
+    section_keys.discard(None)
+    # Нужна хотя бы одна целевая секция (cable/boat); skip сам по себе не включает парсер.
+    if not (section_keys & {"cable", "boat"}):
+        return []
+    # Старый bullet-календарь («Вейкборд-катер» + • …) не перехватываем: его разбирает
+    # _extract_federation_calendar_rows. Блочный формат 2027 — без bullet-ов.
+    if sum(1 for line in lines if _is_bullet_line(line)) >= 2:
         return []
 
     title = _pick_text(item, "raw_title", "title")
@@ -569,6 +599,8 @@ def _extract_federation_block_rows(item: Mapping[str, Any]) -> list[dict[str, An
             return
         data = open_event
         open_event = None
+        if data["section"] not in {"cable", "boat"}:
+            return
         discipline, label = (
             ("wakeboard", _CABLE_TICKER_LABEL) if data["section"] == "cable" else _cater_discipline_and_label()
         )
@@ -603,7 +635,7 @@ def _extract_federation_block_rows(item: Mapping[str, Any]) -> list[dict[str, An
             section = key
             pending_name = ""
             continue
-        if section is None:
+        if section is None or section == _BLOCK_SECTION_SKIP:
             continue
 
         stage = _STAGE_LINE_RE.match(line)
@@ -640,7 +672,17 @@ def _extract_federation_block_rows(item: Mapping[str, Any]) -> list[dict[str, An
             continue
 
         if span:
-            continue  # дата без распознаваемого названия — пропускаем, не угадываем
+            # «Чемпионат России» / следующая строка «4–8 августа 2027 г.»
+            date_at_start = span[0] <= 2
+            if pending_name and date_at_start:
+                flush()
+                open_event = {
+                    "section": section,
+                    "event_name": pending_name,
+                    "date_text": line[span[0] : span[1]],
+                    "location": _clean_inline_remainder(line[span[1] :]),
+                }
+            continue
 
         if open_event is not None and not open_event["location"] and not _looks_like_calendar_event_name(line):
             open_event["location"] = _normalize_line(line.lstrip("📍 "))[:120]
