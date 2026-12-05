@@ -11,7 +11,11 @@ from urllib.parse import urlparse
 from config.settings import config
 from nlp.sanitize import sanitize_text
 from services.competitions_ticker_sync import upsert_competition_rows
-from utils.competitions_contract import is_valid_http_url, normalize_competition_row
+from utils.competitions_contract import (
+    build_federation_ticker_text,
+    is_valid_http_url,
+    normalize_competition_row,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -286,6 +290,10 @@ def extract_competition_row_from_item(item: Mapping[str, Any]) -> dict[str, Any]
 
 def extract_competition_rows_from_item(item: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Извлечь 0..N строк competitions_ticker из одного ingest item."""
+    # Блочный формат ФВЛС (секции «Кабель»/«Катер») имеет приоритет: у bullet-парсера нет секций.
+    block_rows = _extract_federation_block_rows(item)
+    if block_rows:
+        return block_rows
     calendar_rows = _extract_federation_calendar_rows(item)
     if calendar_rows:
         return calendar_rows
@@ -435,6 +443,9 @@ def _build_calendar_competition_row(
     date_text: str,
     location: str,
     combined_text: str,
+    ticker_text: str = "",
+    default_country: str = "",
+    ingest_status: str = "parsed_from_federation_calendar",
 ) -> dict[str, Any] | None:
     clickable_source_url = _resolve_clickable_source_url(item)
     if not is_valid_http_url(clickable_source_url):
@@ -447,30 +458,200 @@ def _build_calendar_competition_row(
     )
     if not start_date or not _is_valid_event_name(event_name):
         return None
-    country = _guess_country(location=location, text=location or combined_text)
+    country = _guess_country(location=location, text=location or combined_text) or default_country
     status = (
         "ARCHIVED"
         if date.fromisoformat(end_date or start_date) < datetime.now(timezone.utc).date()
         else "ACTIVE"
     )
-    return normalize_competition_row(
-        {
-            "id": _make_competition_id(item, event_name, start_date),
-            "status": status,
-            "discipline": discipline,
-            "event_name": event_name,
-            "location": location,
-            "country": country,
-            "start_date": start_date,
-            "end_date": end_date or start_date,
-            "event_url": clickable_source_url,
-            "source_name": source_name or _derive_source_slug(item),
-            "source_url": clickable_source_url,
-            "raw_title": title or event_name,
-            "ingest_status": "parsed_from_federation_calendar",
-            "ingest_error": "",
-        }
-    )
+    payload: dict[str, Any] = {
+        "id": _make_competition_id(item, event_name, start_date),
+        "status": status,
+        "discipline": discipline,
+        "event_name": event_name,
+        "location": location,
+        "country": country,
+        "start_date": start_date,
+        "end_date": end_date or start_date,
+        "event_url": clickable_source_url,
+        "source_name": source_name or _derive_source_slug(item),
+        "source_url": clickable_source_url,
+        "raw_title": title or event_name,
+        "ingest_status": ingest_status,
+        "ingest_error": "",
+    }
+    if ticker_text:
+        payload["ticker_text"] = ticker_text
+    return normalize_competition_row(payload)
+
+
+# --- Блочный формат календаря ФВЛС (без bullet-ов, секции «Кабель»/«Катер») ---
+
+_BLOCK_SECTIONS = {"кабель": "cable", "катер": "boat"}
+_STAGE_LINE_RE = re.compile(
+    r"^\s*(?P<stage>[IVXLСХІ]{1,5}|\d{1,2})\s*[).]?\s*этап\b\s*[-–—:]?\s*(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_CABLE_TICKER_LABEL = "Вейкборд (кабель)"
+_CATER_TICKER_LABELS = {
+    "both": ("both", "Вейкборд (катер) и вейксерф (доска длинная)"),
+    "wakeboard": ("wakeboard", "Вейкборд (катер)"),
+    "wakesurf": ("wakesurf", "Вейксерф (доска длинная)"),
+}
+
+
+def _block_section_key(line: str) -> str | None:
+    """Строка-секция «Кабель» / «Катер» (целиком, без цифр и прочего текста)."""
+    cleaned = re.sub(r"[^\w]+", " ", str(line or "").lower()).strip()
+    return _BLOCK_SECTIONS.get(cleaned)
+
+
+def _date_span(text: str) -> tuple[int, int] | None:
+    """Позиции первой даты/диапазона в строке (для отделения места от даты)."""
+    for pattern in (_TEXTUAL_CROSS_MONTH_RE, _TEXTUAL_SAME_MONTH_RE, _NUMERIC_DATE_RE):
+        match = pattern.search(text)
+        if match:
+            return match.start(), match.end()
+    return None
+
+
+def _clean_inline_remainder(value: str) -> str:
+    text = re.sub(r"^\s*(?:г\.|года|год)\s*", "", str(value or ""), flags=re.IGNORECASE)
+    text = text.strip(" \t-–—:,;.")
+    return _normalize_line(text)[:120] if text else ""
+
+
+def _cater_discipline_and_label() -> tuple[str, str]:
+    mode = str(getattr(config, "COMPETITIONS_FVLS_CATER_DISCIPLINE", "both") or "both").strip().lower()
+    return _CATER_TICKER_LABELS.get(mode, _CATER_TICKER_LABELS["both"])
+
+
+def _extract_federation_block_rows(item: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Разобрать календарь ФВЛС в блочном формате.
+
+    Пример::
+
+        Кабель
+        Кубок России
+        I этап - 25–27 июня 2027 г.
+        Казань
+        Катер
+        Первенство России - 9–12 августа 2027 г.
+        Сочи
+
+    Секция «Кабель» -> wakeboard; «Катер» -> настройка COMPETITIONS_FVLS_CATER_DISCIPLINE
+    (по умолчанию both). Работает только для доверенных источников федерации и только
+    если в тексте есть явная секция «Кабель»/«Катер»: старый bullet-формат не затрагивается.
+    """
+    if not _is_trusted_federation_source(item):
+        return []
+    content = _pick_text(item, "raw_content", "content", "transcript")
+    if not content:
+        return []
+    lines = [str(raw or "").strip() for raw in content.splitlines()]
+    lines = [line for line in lines if line]
+    if not any(_block_section_key(line) for line in lines):
+        return []
+
+    title = _pick_text(item, "raw_title", "title")
+    combined = "\n".join(part for part in (title, content) if part)
+    published_at = item.get("original_published_at") or item.get("date") or item.get("created_at")
+
+    rows: list[dict[str, Any]] = []
+    section: str | None = None
+    pending_name = ""
+    # Событие, у которого дата уже разобрана, но место ещё может прийти следующей строкой.
+    open_event: dict[str, Any] | None = None
+
+    def flush() -> None:
+        nonlocal open_event
+        if open_event is None:
+            return
+        data = open_event
+        open_event = None
+        discipline, label = (
+            ("wakeboard", _CABLE_TICKER_LABEL) if data["section"] == "cable" else _cater_discipline_and_label()
+        )
+        start_date, end_date = _extract_date_range(data["date_text"], published_at=published_at)
+        if not start_date:
+            return
+        ticker_text = build_federation_ticker_text(
+            label=label,
+            event_name=data["event_name"],
+            location=data["location"],
+            start_date=start_date,
+            end_date=end_date,
+        )
+        row = _build_calendar_competition_row(
+            item,
+            event_name=data["event_name"],
+            discipline=discipline,
+            date_text=data["date_text"],
+            location=data["location"],
+            combined_text=combined,
+            ticker_text=ticker_text,
+            default_country="Russia",
+            ingest_status="parsed_from_federation_calendar",
+        )
+        if row:
+            rows.append(row)
+
+    for line in lines:
+        key = _block_section_key(line)
+        if key:
+            flush()
+            section = key
+            pending_name = ""
+            continue
+        if section is None:
+            continue
+
+        stage = _STAGE_LINE_RE.match(line)
+        span = _date_span(line)
+
+        if stage and _date_span(stage.group("rest") or ""):
+            flush()
+            rest = stage.group("rest")
+            r_start, r_end = _date_span(rest)  # type: ignore[misc]
+            stage_label = f"{stage.group('stage').upper()} этап"
+            base = pending_name or ""
+            if not base:
+                continue
+            open_event = {
+                "section": section,
+                "event_name": f"{base}, {stage_label}",
+                "date_text": rest[r_start:r_end],
+                "location": _clean_inline_remainder(rest[r_end:]),
+            }
+            continue
+
+        if span and _looks_like_calendar_event_name(line[: span[0]]):
+            # «Чемпионат России - 4–8 августа 2027 г.»: название и дата в одной строке.
+            flush()
+            name = _normalize_line(line[: span[0]].strip(" \t-–—:,;"))
+            if not name:
+                continue
+            open_event = {
+                "section": section,
+                "event_name": name,
+                "date_text": line[span[0] : span[1]],
+                "location": _clean_inline_remainder(line[span[1] :]),
+            }
+            continue
+
+        if span:
+            continue  # дата без распознаваемого названия — пропускаем, не угадываем
+
+        if open_event is not None and not open_event["location"] and not _looks_like_calendar_event_name(line):
+            open_event["location"] = _normalize_line(line.lstrip("📍 "))[:120]
+            continue
+
+        if "календар" not in line.lower() and _looks_like_calendar_event_name(line):
+            flush()
+            pending_name = _normalize_line(line.rstrip(":").strip())
+
+    flush()
+    return rows
 
 
 def _extract_federation_calendar_rows(item: Mapping[str, Any]) -> list[dict[str, Any]]:

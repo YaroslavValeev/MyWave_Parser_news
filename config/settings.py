@@ -95,6 +95,11 @@ class Config:
     # Лист бегущей строки соревнований (контракт Site_MyWave competitions_ticker v1)
     COMPETITIONS_SHEET_NAME = os.getenv("COMPETITIONS_SHEET_NAME", "competitions_ticker")
     COMPETITIONS_SYNC_ENABLED = os.getenv("COMPETITIONS_SYNC_ENABLED", "true").lower() == "true"
+    # Секция «Катер» в блочном календаре ФВЛС: both = вейкборд (катер) + вейксерф (доска длинная).
+    # Допустимо: both | wakeboard | wakesurf. Старый формат «Вейкборд-катер» не затрагивается.
+    COMPETITIONS_FVLS_CATER_DISCIPLINE = (
+        os.getenv("COMPETITIONS_FVLS_CATER_DISCIPLINE", "both").strip().lower() or "both"
+    )
     COMPETITIONS_ARCHIVE_HOUR = int(os.getenv("COMPETITIONS_ARCHIVE_HOUR", "3"))
     COMPETITIONS_ARCHIVE_MINUTE = int(os.getenv("COMPETITIONS_ARCHIVE_MINUTE", "15"))
     COMPETITIONS_CACHE_INVALIDATE_ENDPOINT = (

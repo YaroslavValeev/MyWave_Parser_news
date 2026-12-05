@@ -188,10 +188,11 @@ def normalize_competition_row(row: Mapping[str, Any], *, now_iso: str | None = N
 
 
 def _discipline_label(discipline: str) -> str:
+    # Формат синхронизирован с автотекстом сайта: «Wakesurf / Wakeboard» (через «/»).
     mapping = {
         "wakesurf": "Wakesurf",
         "wakeboard": "Wakeboard",
-        "both": "Wakesurf & Wakeboard",
+        "both": "Wakesurf / Wakeboard",
     }
     return mapping.get(discipline, discipline.capitalize())
 
@@ -216,6 +217,131 @@ def build_ticker_text(row: Mapping[str, Any]) -> str:
     place = ", ".join(place_parts) if place_parts else "—"
     dates = _format_date_range(start, end) if start and end else "—"
     return f"{_discipline_label(discipline)} · {event_name} · {place} · {dates}"
+
+
+def build_federation_ticker_text(
+    *,
+    label: str,
+    event_name: str,
+    location: str,
+    start_date: str,
+    end_date: str,
+) -> str:
+    """Подпись marquee для календаря ФВЛС: русская метка дисциплины, без страны.
+
+    Пример: «Вейкборд (кабель) · Кубок России, I этап · г. Санкт-Петербург, … · 25–27.06.2027».
+    """
+    start = _parse_date(start_date)
+    end = _parse_date(end_date) or start
+    place = str(location or "").strip() or "—"
+    dates = _format_date_range(start, end) if start and end else "—"
+    return f"{label} · {str(event_name or '').strip()} · {place} · {dates}"
+
+
+# --- Владение полями строки: manual vs parser -------------------------------
+# Строки, залитые вручную, помечаются ingest_status = "manual_*".
+# Парсер может обновлять их данные (даты, место, ссылки), но НЕ перетирает
+# ticker_text и ingest_status: эти поля принадлежат человеку/сайту.
+MANUAL_INGEST_PREFIX = "manual"
+
+
+def is_manual_row(record: Mapping[str, Any]) -> bool:
+    return str(record.get("ingest_status") or "").strip().lower().startswith(
+        MANUAL_INGEST_PREFIX
+    )
+
+
+def apply_manual_row_protection(
+    normalized: Mapping[str, Any],
+    prior: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Сохранить ручные ticker_text и ingest_status существующей manual-строки."""
+    out = dict(normalized)
+    prior_ticker = str(prior.get("ticker_text") or "").strip()
+    if prior_ticker:
+        out["ticker_text"] = prior_ticker
+    prior_ingest = str(prior.get("ingest_status") or "").strip()
+    if prior_ingest:
+        out["ingest_status"] = prior_ingest
+    return out
+
+
+def _name_key(value: object) -> str:
+    return re.sub(r"[\W_]+", "", str(value or "").lower())
+
+
+def _source_family(url: object) -> str:
+    parsed = urlparse(str(url or "").strip())
+    host = (parsed.netloc or "").lower().removeprefix("www.")
+    parts = [part for part in parsed.path.split("/") if part]
+    if host in {"t.me", "telegram.me"} and parts:
+        return f"{host}/{parts[0].lower()}"
+    return host
+
+
+def adopt_manual_row_ids(
+    rows: Iterable[Mapping[str, Any]],
+    existing_records: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Вариант A для ID: распарсенная строка берёт id совпавшей manual-строки.
+
+    Совпадение: те же start_date/end_date и (то же нормализованное название
+    ИЛИ тот же источник — канал/хост). Один manual-id усыновляется не более раза.
+    Это исключает дубли в листе, когда ручная заливка предшествовала парсеру.
+    """
+    incoming = [dict(row) for row in rows]
+    manual = [
+        dict(rec)
+        for rec in existing_records
+        if is_manual_row(rec) and str(rec.get("id") or "").strip()
+    ]
+    if not manual:
+        return incoming
+
+    manual_ids = {str(rec["id"]).strip() for rec in manual}
+    used: set[str] = {
+        str(row.get("id") or "").strip()
+        for row in incoming
+        if str(row.get("id") or "").strip() in manual_ids
+    }
+
+    for row in incoming:
+        row_id = str(row.get("id") or "").strip()
+        if row_id in manual_ids:
+            continue
+        start = str(row.get("start_date") or "").strip()
+        end = str(row.get("end_date") or "").strip() or start
+        if not start:
+            continue
+        candidates = [
+            rec
+            for rec in manual
+            if str(rec["id"]).strip() not in used
+            and str(rec.get("start_date") or "").strip() == start
+            and (str(rec.get("end_date") or "").strip() or start) == end
+        ]
+        if not candidates:
+            continue
+        row_name = _name_key(row.get("event_name"))
+        row_family = _source_family(row.get("source_url") or row.get("event_url"))
+        by_name = [rec for rec in candidates if _name_key(rec.get("event_name")) == row_name]
+        chosen: Mapping[str, Any] | None = None
+        if len(by_name) == 1:
+            chosen = by_name[0]
+        elif not by_name and row_family:
+            by_family = [
+                rec
+                for rec in candidates
+                if _source_family(rec.get("source_url") or rec.get("event_url")) == row_family
+            ]
+            if len(by_family) == 1:
+                chosen = by_family[0]
+        if chosen is None:
+            continue
+        adopted_id = str(chosen["id"]).strip()
+        row["id"] = adopted_id
+        used.add(adopted_id)
+    return incoming
 
 
 def should_archive_row(row: Mapping[str, Any], *, today: date | None = None) -> bool:
@@ -336,10 +462,15 @@ __all__ = [
     "ACCEPTANCE_TEST_IDS",
     "COMPETITIONS_COLUMNS",
     "COMPETITIONS_REQUIRED_COLUMNS",
+    "MANUAL_INGEST_PREFIX",
     "VALID_DISCIPLINES",
     "VALID_STATUSES",
     "acceptance_test_rows",
+    "adopt_manual_row_ids",
+    "apply_manual_row_protection",
+    "build_federation_ticker_text",
     "build_ticker_text",
+    "is_manual_row",
     "competition_display_phase",
     "competition_is_live",
     "filter_competition_rows_for_window",

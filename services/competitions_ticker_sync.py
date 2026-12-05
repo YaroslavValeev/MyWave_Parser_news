@@ -14,6 +14,9 @@ from utils.competitions_contract import (
     ACCEPTANCE_TEST_IDS,
     COMPETITIONS_COLUMNS,
     acceptance_test_rows,
+    adopt_manual_row_ids,
+    apply_manual_row_protection,
+    is_manual_row,
     normalize_competition_row,
     normalize_status,
     should_archive_row,
@@ -77,8 +80,39 @@ def _row_to_cells(row: Mapping[str, Any], header: list[str]) -> list[str]:
     return [str(row.get(col) or "") for col in header]
 
 
-async def upsert_competition_row(doc, row: Mapping[str, Any]) -> tuple[bool, str]:
-    """Upsert одной строки по id. Возвращает (ok, action append|update|skip)."""
+def _load_existing_records(doc) -> dict[str, dict[str, Any]] | None:
+    """Прочитать существующие строки листа один раз: {id: record}.
+
+    Возвращает None, если лист не удалось прочитать: тогда писать нельзя, иначе
+    можно затереть ручные ticker_text (защита manual-строк работает только по факту чтения).
+    """
+    ws = get_worksheet(doc, competitions_sheet_name())
+    if ws is None:
+        return {}
+    try:
+        records = ws.get_all_records()
+    except Exception:
+        LOGGER.exception("competitions: cannot read existing rows for ownership check")
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        rec_id = str(rec.get("id") or "").strip()
+        if rec_id:
+            out[rec_id] = dict(rec)
+    return out
+
+
+async def upsert_competition_row(
+    doc,
+    row: Mapping[str, Any],
+    *,
+    existing: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[bool, str]:
+    """Upsert одной строки по id. Возвращает (ok, action append|update|skip).
+
+    Если строка в листе помечена как manual (ingest_status = manual_*), её
+    ticker_text и ingest_status сохраняются — парсер обновляет только данные события.
+    """
     normalized = normalize_competition_row(row)
     ok, reason = validate_competition_row(normalized)
     if not ok:
@@ -88,6 +122,18 @@ async def upsert_competition_row(doc, row: Mapping[str, Any]) -> tuple[bool, str
             reason,
         )
         return False, f"invalid:{reason}"
+
+    if existing is None:
+        existing = _load_existing_records(doc)
+        if existing is None:
+            return False, "existing_unreadable"
+    prior = existing.get(normalized["id"])
+    if prior is not None and is_manual_row(prior):
+        normalized = apply_manual_row_protection(normalized, prior)
+        LOGGER.info(
+            "competitions manual row protected id=%s (ticker_text/ingest_status kept)",
+            normalized["id"],
+        )
 
     sheet = competitions_sheet_name()
     updated = await update_item(doc, sheet, normalized, lookup_field="id")
@@ -122,11 +168,27 @@ async def upsert_competition_rows(
         return stats
 
     await ensure_competitions_sheet_headers(doc)
+    existing = _load_existing_records(doc)
+    if existing is None:
+        stats["errors"] = len(rows)
+        return stats
+
+    # Вариант A: распарсенные события берут id уже залитых вручную строк, без дублей.
+    adopted_rows = adopt_manual_row_ids(rows, existing.values())
+    adopted = sum(
+        1
+        for before, after in zip(rows, adopted_rows)
+        if str(before.get("id") or "").strip() != str(after.get("id") or "").strip()
+    )
+    if adopted:
+        stats["adopted"] = adopted
+        LOGGER.info("competitions adopted manual row ids count=%s", adopted)
+    rows = adopted_rows
     any_written = False
 
     for row in rows:
         try:
-            ok, action = await upsert_competition_row(doc, row)
+            ok, action = await upsert_competition_row(doc, row, existing=existing)
         except Exception:
             LOGGER.exception("competitions upsert failed id=%s", row.get("id"))
             stats["errors"] += 1
