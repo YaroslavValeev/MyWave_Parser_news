@@ -73,6 +73,36 @@ def test_fvls_flattened_single_line_content_still_parses():
     assert set(_by_start(rows)) == MANUAL_DATE_KEYS | EXTRA_DATE_KEYS
 
 
+def test_fvls_markdown_bold_headers_do_not_block_parser():
+    """Как в SQLite на RU: заголовки обёрнуты в **...**, из-за * нельзя считать bullet."""
+    raw = FIXTURE.read_text(encoding="utf-8")
+    md = (
+        raw.replace(
+            "КАЛЕНДАРЬ ВСЕРОССИЙСКИХ И МЕЖРЕГИОНАЛЬНЫХ СОРЕВНОВАНИЙ ФВЛС РОССИИ - 2027",
+            "**КАЛЕНДАРЬ ВСЕРОССИЙСКИХ И МЕЖРЕГИОНАЛЬНЫХ СОРЕВНОВАНИЙ ФВЛС РОССИИ - 2027**",
+            1,
+        )
+        .replace(
+            "ВЕЙКБОРД-ЭЛЕКТРОТЯГА И ПОДА-ВЕЙКБОРД-ЭЛЕКТРОТЯГА",
+            "**ВЕЙКБОРД-ЭЛЕКТРОТЯГА И ПОДА-ВЕЙКБОРД-ЭЛЕКТРОТЯГА**",
+            1,
+        )
+        .replace(
+            "ВЕЙКБОРД-КАТЕР, КАТЕР-ДОСКА-ДЛИННАЯ И КАТЕР-ДОСКА-КОРОТКАЯ",
+            "**ВЕЙКБОРД-КАТЕР, КАТЕР-ДОСКА-ДЛИННАЯ И КАТЕР-ДОСКА-КОРОТКАЯ**",
+            1,
+        )
+        .replace(
+            "КЛАССИЧЕСКИЕ ВОДНОЛЫЖНЫЕ ДИСЦИПЛИНЫ",
+            "**КЛАССИЧЕСКИЕ ВОДНОЛЫЖНЫЕ ДИСЦИПЛИНЫ**",
+            1,
+        )
+    )
+    rows = extract_competition_rows_from_item(_item(raw_content=md, content=md))
+    assert len(rows) == 8
+    assert set(_by_start(rows)) == MANUAL_DATE_KEYS | EXTRA_DATE_KEYS
+
+
 def test_fvls_disciplines_cable_wakeboard_cater_both():
     by_start = _by_start(extract_competition_rows_from_item(_item()))
     for key in [

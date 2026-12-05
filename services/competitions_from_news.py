@@ -391,8 +391,30 @@ def _is_trusted_federation_source(item: Mapping[str, Any]) -> bool:
 
 
 def _is_bullet_line(line: str) -> bool:
+    """Настоящий list-bullet, не markdown-bold ``**заголовок**``.
+
+    В БД посты Telegram часто приходят с ``**...**``. Раньше первый ``*``
+    считался bullet → блочный календарь ФВЛС ошибочно отключался.
+    """
     stripped = str(line or "").lstrip()
-    return bool(stripped) and stripped[0] in "•●▪*-"
+    if not stripped:
+        return False
+    if stripped.startswith("**"):
+        return False
+    if stripped[0] in "•●▪":
+        return True
+    # "* item" / "- item", но не "**bold" и не одиночный дефис в слове
+    if stripped[0] in "*-" and len(stripped) > 1 and stripped[1].isspace():
+        return True
+    return False
+
+
+def _strip_md_markers(line: str) -> str:
+    """Убрать окружающие ** / * у строки заголовка календаря."""
+    text = str(line or "").strip()
+    text = re.sub(r"^\*{1,2}\s*", "", text)
+    text = re.sub(r"\s*\*{1,2}$", "", text)
+    return text.strip()
 
 
 def _strip_bullet(line: str) -> str:
@@ -621,7 +643,8 @@ def _extract_federation_block_rows(item: Mapping[str, Any]) -> list[dict[str, An
     content = _pick_text(item, "raw_content", "content", "transcript")
     if not content:
         return []
-    lines = _calendar_content_lines(content)
+    lines = [_strip_md_markers(line) for line in _calendar_content_lines(content)]
+    lines = [line for line in lines if line]
     section_keys = {_block_section_key(line) for line in lines}
     section_keys.discard(None)
     # Нужна хотя бы одна целевая секция (cable/boat); skip сам по себе не включает парсер.
