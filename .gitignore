@@ -3,14 +3,34 @@ session_string.txt
 *.session
 *.session.bak
 /.venv*/
+/venv/
+.venv/
+.venv311/
+venv/
 __pycache__/
 .pytest_cache/
 .mypy_cache/
 downloads/raw_feed_backup.csv
-# .env
 credentials.json
+backups/
 *.session
 logs/
 __pycache__/
 *.pyc
 *.log
+# Экспорт owner_* при сбое Google Sheets
+exports/
+data/exports/
+# Состояние round-robin чанков collect_sources (рядом с БД)
+.collect_chunk_index
+last_collect_report.json
+data/last_collect_report.json
+.env
+.env.local
+*.pem
+# Локальная SQLite и скачанные медиа
+*.db
+*.db-journal
+downloads/
+_aiosqlite_local_backup/
+_split_pr_b_paths.txt
